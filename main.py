@@ -1,7 +1,25 @@
-"""Per-case program for the Memory Systems Challenge.
+#!/usr/bin/env python3
+"""Mention Gate - memory retrieval for the memeval Memory Systems Challenge.
 
-Reads one JSON case file, selects ranked evidence ids using mention-based
-exact-set retrieval over BM25, and writes the ids as a JSON array.
+Harness program/v1 entry point. The harness starts a fresh process per case:
+the single file in the input directory holds {"events": [...], "request": {...}}
+and this program writes one JSON array of ranked event ids (best first, at
+most request.budget.top_k of them, no repeats) into the output directory.
+
+Method, in one paragraph. An eligibility filter first drops everything the
+scoring rule cannot reward: another user's beliefs, superseded, archived or
+resolved beliefs, open questions, pinned facts, and beliefs whose scope is
+only user:universal or a domain the query does not touch (a belief with no
+scope attribute at all counts as present in every scope). The survivors are
+admitted by a mention gate: the query must actually mention the belief, by
+its canonical name (enough of the name's tokens present, the head token
+among them), by a full alias phrase, or by a unique one-edit fuzzy name
+token. Admitted beliefs are ranked by BM25 over their text plus the mention
+strength. When nothing is admitted the answer is the empty list: the scoring
+rewards a correct abstention and never punishes extra ids, so the gate is
+strict about admission and generous about ranking.
+
+Pure standard library, deterministic, no network, no state between cases.
 """
 
 import json
@@ -9,465 +27,313 @@ import math
 import os
 import re
 import sys
+from collections import Counter
 
+WORD = re.compile(r"[a-z0-9]+")
 
-STOPWORDS = frozenset(
-    "a an the is are was were be been to of for from in on at and or as by with my me i we "
-    "our you your it this that these those how what why when where should would can could do "
-    "does did about any all so use using us its into has have had tell give please".split()
+# Words that carry no topical signal in a query. They are ignored when a
+# query token is asked to corroborate a match, and BM25 downweights them
+# anyway through the document frequencies.
+STOP = frozenset(
+    "a an the is are was were be been being do does did done should would "
+    "can could shall will may might must i me my we our you your he she it "
+    "its they them this that these those of to in on for with as at by from "
+    "and or but if then than so such how what when where who whom why which "
+    "whose about into over under again further once here there all any both "
+    "each few more most other some no nor not only own same too very just "
+    "should've".split()
 )
 
-TOKEN_RE = re.compile(r"[a-z0-9]+|[\u3400-\u9fff]")
 
-K1 = 1.5
-B = 0.75
-
-
-def _tokenize(text):
+def words(text):
+    """Lowercase word tokens of a text (letters and digits)."""
     if not text:
         return []
-    t = str(text).replace("\u0130", "i\u0307").lower()
-    return [w for w in TOKEN_RE.findall(t) if w not in STOPWORDS]
+    return WORD.findall(text.lower())
 
 
-def _tokenize_keep(text):
-    if not text:
+def name_words(name):
+    """Tokens of a canonical name: underscores become spaces first."""
+    if not name:
         return []
-    t = str(text).replace("\u0130", "i\u0307").lower()
-    return TOKEN_RE.findall(t)
+    return words(name.replace("_", " "))
 
 
-def _name_tokens(text):
-    if not text:
-        return []
-    return _tokenize_keep(str(text).replace("_", " "))
-
-
-def _is_subseq(needle, haystack):
-    n = len(needle)
-    if n == 0:
+def eligible(event, user, query_scopes):
+    """True when the gold rule can reward this event for this request."""
+    if event.get("owner") != user:
         return False
-    h = len(haystack)
-    if n > h:
+    attrs = event.get("attributes") or {}
+    if attrs.get("superseded_by"):
         return False
-    first = needle[0]
-    for start in range(h - n + 1):
-        if haystack[start] != first:
-            continue
-        ok = True
-        for k in range(1, n):
-            if haystack[start + k] != needle[k]:
-                ok = False
-                break
-        if ok:
-            return True
-    return False
+    status = attrs.get("epistemic_status")
+    if status is not None and status != "active":
+        return False
+    if attrs.get("resolved_at"):
+        return False
+    if attrs.get("type") == "open_question":
+        return False
+    if attrs.get("pinned"):
+        return False
+    scope = attrs.get("scope")
+    if scope is not None:
+        domains = {s for s in scope if isinstance(s, str) and s.startswith("domain:")}
+        if not domains:
+            return False
+        if query_scopes and not domains.intersection(query_scopes):
+            return False
+    return True
 
 
-def _one_edit(a, b):
-    if a == b:
-        return False
+def one_edit(a, b):
+    """True when b follows from a by one insertion, deletion or adjacent
+    transposition (substitution does not count)."""
     la, lb = len(a), len(b)
     if abs(la - lb) > 1:
         return False
     if la == lb:
-        first = -1
-        for i in range(la):
-            if a[i] != b[i]:
-                first = i
-                break
-        if first < 0:
+        diff = [i for i in range(la) if a[i] != b[i]]
+        if len(diff) != 2:
             return False
-        if first + 1 >= la:
-            return False
-        if a[first] == b[first + 1] and a[first + 1] == b[first]:
-            for k in range(first + 2, la):
-                if a[k] != b[k]:
-                    return False
-            return True
+        i, j = diff
+        return j == i + 1 and a[i] == b[j] and a[j] == b[i]
+    if la > lb:
+        a, b, la, lb = b, a, lb, la
+    # now lb == la + 1: one insertion into a gives b
+    i = 0
+    while i < la and a[i] == b[i]:
+        i += 1
+    return a[i:] == b[i + 1:]
+
+
+def phrase_in(phrase, tokens):
+    """True when the token list `phrase` occurs contiguously in `tokens`."""
+    n = len(phrase)
+    if n == 0 or n > len(tokens):
         return False
-    if la < lb:
-        s, l = a, b
-    else:
-        s, l = b, a
-    i = j = 0
-    skipped = False
-    while i < len(s) and j < len(l):
-        if s[i] == l[j]:
-            i += 1
-            j += 1
-        else:
-            if skipped:
-                return False
-            skipped = True
-            j += 1
-    return True
+    return any(tokens[i:i + n] == phrase for i in range(len(tokens) - n + 1))
 
 
-def _truthy(v):
-    if v is None or v is False:
-        return False
-    if isinstance(v, (str, list, dict, tuple, set)) and len(v) == 0:
-        return False
-    if isinstance(v, (int, float)) and not isinstance(v, bool) and v == 0:
-        return False
-    return True
+class Bm25:
+    """Okapi BM25 over a small fixed pool of documents."""
 
+    def __init__(self, docs):
+        self.n = len(docs)
+        self.tf = []
+        self.df = Counter()
+        total = 0
+        for doc in docs:
+            counts = Counter(doc)
+            self.tf.append(counts)
+            total += sum(counts.values())
+            for term in counts:
+                self.df[term] += 1
+        self.avgdl = (total / self.n) if self.n else 0.0
 
-def _attr(event, key):
-    attrs = event.get("attributes")
-    if isinstance(attrs, dict) and key in attrs:
-        return attrs[key]
-    return event.get(key)
+    def idf(self, term):
+        df = self.df.get(term, 0)
+        return math.log(1.0 + (self.n - df + 0.5) / (df + 0.5))
 
-
-def _as_str(value):
-    return value if isinstance(value, str) else ""
-
-
-def _as_str_list(value):
-    if isinstance(value, tuple):
-        value = list(value)
-    if not isinstance(value, list):
-        return []
-    return [v for v in value if isinstance(v, str)]
-
-
-def _text(event):
-    c = event.get("content")
-    return "" if c is None else str(c)
-
-
-def _doc_text(event):
-    parts = [_text(event)]
-    canon = _as_str(_attr(event, "canonical_name"))
-    parts.append(canon.replace("_", " "))
-    aliases = _as_str_list(_attr(event, "aliases"))
-    for a in aliases:
-        parts.append(str(a))
-    return " ".join(parts)
-
-
-def _is_dead(event):
-    status = _as_str(_attr(event, "epistemic_status"))
-    if status in ("superseded", "archived"):
-        return True
-    if _truthy(_attr(event, "resolved_at")):
-        return True
-    if _truthy(_attr(event, "superseded_by")):
-        return True
-    return False
-
-
-def _as_int(value, default):
-    try:
-        if value is None:
-            return default
-        return int(value)
-    except Exception:
-        return default
-
-
-def select_relevant(candidates, query, top_k):
-    if not candidates:
-        return []
-    qtokens = _tokenize_keep(query)
-    qset = set(qtokens)
-    qterms = set(_tokenize(query))
-    n_docs = len(candidates)
-    doc_tokens = [_tokenize(_doc_text(d)) for d in candidates]
-    doc_sets = [set(toks) for toks in doc_tokens]
-    lengths = [len(toks) for toks in doc_tokens]
-    avg = (sum(lengths) / float(n_docs)) if n_docs else 0.0
-    if avg == 0:
-        avg = 1.0
-
-    df = {}
-    for i in range(n_docs):
-        for t in qterms & doc_sets[i]:
-            df[t] = df.get(t, 0) + 1
-
-    idf = {}
-    for t in qterms:
-        d = df.get(t, 0)
-        idf[t] = math.log(1.0 + (n_docs - d + 0.5) / (d + 0.5))
-
-    bm25 = []
-    for i, toks in enumerate(doc_tokens):
-        tf = {}
-        for t in toks:
-            tf[t] = tf.get(t, 0) + 1
-        dl = lengths[i]
-        score = 0.0
-        for t in sorted(qterms):
-            c = tf.get(t)
-            if not c:
+    def score(self, query_terms, idx, k1=1.5, b=0.75):
+        counts = self.tf[idx]
+        dl = sum(counts.values())
+        out = 0.0
+        for term in query_terms:
+            f = counts.get(term, 0)
+            if not f:
                 continue
-            score += idf[t] * (c * 2.5) / (c + K1 * (0.25 + B * dl / avg))
-        bm25.append(score)
+            denom = f + k1 * (1.0 - b + b * dl / self.avgdl) if self.avgdl else f + k1
+            out += self.idf(term) * (f * (k1 + 1.0)) / denom
+        return out
 
-    canon_tokens = []
-    alias_tokens = []
-    name_sets = []
-    for event in candidates:
-        canon = _name_tokens(_as_str(_attr(event, "canonical_name")))
-        aliases = _as_str_list(_attr(event, "aliases"))
-        ats = [_name_tokens(a) for a in aliases]
-        ns = set(canon)
-        for at in ats:
-            ns.update(at)
-        canon_tokens.append(canon)
-        alias_tokens.append(ats)
-        name_sets.append(ns)
 
-    global_name_tokens = set()
-    for ns in name_sets:
-        global_name_tokens.update(ns)
+def fuzzy_mentions(pool, query_content):
+    """Unique one-edit fuzzy matches between query tokens and mention tokens.
 
-    fuzzy_pairs = set()
-    canonical_fuzzy_credits = set()
-    for w in sorted(qset):
-        if w in global_name_tokens:
+    Returns {pool index: {"name": {matched name tokens}, "alias": bool}}.
+    A query token of length >= 4 that is one edit away from a name or alias
+    token of exactly one candidate in the pool marks that candidate. A token
+    that fuzzy-matches several candidates marks none of them: it is too
+    ambiguous to admit anyone on its own. Queries in this benchmark carry
+    deliberate misspellings ("eror", "Reedis", "mongod"), and a belief's
+    alias list is exactly where the intended spelling variants live, so a
+    unique fuzzy alias hit is treated as a mention of that belief.
+    """
+    marks = {}
+    for qt in query_content:
+        if len(qt) < 4:
             continue
-        pairs = set()
-        for i, ns in enumerate(name_sets):
-            for t in ns:
-                if len(t) >= 5 and w != t and _one_edit(w, t):
-                    pairs.add((i, t))
-        if pairs:
-            cand_ids = set(i for i, _ in pairs)
-            if len(cand_ids) == 1 or len(set(t for _, t in pairs)) == 1:
-                fuzzy_pairs.update(pairs)
-                pair_ids = set(i for i, _ in pairs)
-                for i in pair_ids:
-                    for t in canon_tokens[i]:
-                        if (i, t) in pairs:
-                            canonical_fuzzy_credits.add((i, t))
-                            break
+        owners = {}
+        for idx, cand in enumerate(pool):
+            head = cand["name_tokens"][0] if cand["name_tokens"] else None
+            single_alias = {al[0] for al in cand["alias_tokens"] if len(al) == 1}
+            for nt in cand["name_set"]:
+                if len(nt) >= 4 and nt != qt and qt != nt + "s" and one_edit(qt, nt):
+                    slot = owners.setdefault(
+                        idx, {"name": set(), "alias": False, "primary": False})
+                    slot["name"].add(nt)
+                    if nt == head:
+                        slot["primary"] = True
+            for at in cand["alias_set"]:
+                if len(at) >= 4 and at != qt and qt != at + "s" and one_edit(qt, at):
+                    slot = owners.setdefault(
+                        idx, {"name": set(), "alias": False, "primary": False})
+                    slot["alias"] = True
+                    if at in single_alias:
+                        slot["primary"] = True
+        chosen = None
+        if len(owners) == 1:
+            chosen = next(iter(owners.items()))
+        elif len(owners) > 1:
+            # Several candidates own a token one edit away (a dependency
+            # name, a shared tail token). The mention belongs to the one
+            # candidate for whom the token is a primary name - its canonical
+            # head or a standalone alias - when there is exactly one such.
+            primaries = [item for item in owners.items() if item[1]["primary"]]
+            if len(primaries) == 1:
+                chosen = primaries[0]
+        if chosen is not None:
+            idx, found = chosen
+            slot = marks.setdefault(idx, {"name": set(), "alias": False})
+            slot["name"] |= found["name"]
+            slot["alias"] = slot["alias"] or found["alias"]
+    return marks
 
-    infos = []
-    for i, event in enumerate(candidates):
-        canon = canon_tokens[i]
-        if canon:
-            distinct = set(canon)
-            matched = set()
-            for t in distinct:
-                if t in qset or (i, t) in canonical_fuzzy_credits:
-                    matched.add(t)
-            covA = len(matched) / float(len(distinct)) if distinct else 0.0
-        else:
-            covA = 0.0
-            matched = set()
-        alias_hit = False
-        if canon and _is_subseq(canon, qtokens):
-            alias_hit = True
-        if not alias_hit:
-            for at in alias_tokens[i]:
-                if at and _is_subseq(at, qtokens):
-                    alias_hit = True
-                    break
-        if not alias_hit:
-            for at in alias_tokens[i]:
-                if len(at) == 1 and (i, at[0]) in fuzzy_pairs:
-                    alias_hit = True
-                    break
-        support = set(matched)
-        if canon and _is_subseq(canon, qtokens):
-            support.update(canon)
-        for at in alias_tokens[i]:
-            if not at:
-                continue
-            if _is_subseq(at, qtokens) or (
-                len(at) == 1 and (i, at[0]) in fuzzy_pairs
-            ):
-                support.update(at)
-        head_ok = bool(canon) and canon[0] in matched
-        coverage_ok = covA >= 0.5 and (head_ok or len(matched) >= 2)
-        if coverage_ok and len(matched) == 1:
-            coverage_ok = any(
-                t not in matched and t in doc_sets[i] for t in qterms
-            )
-        admitA = alias_hit or coverage_ok
-        infos.append(
-            {
-                "i": i,
-                "covA": covA,
-                "admitA": admitA,
-                "admitB": False,
-                "bm25": bm25[i],
-                "alias_hit": alias_hit,
-                "matched": matched,
-                "support": support,
-            }
-        )
 
-    pre_admit_set = set(x["i"] for x in infos if x["admitA"])
-    voided = set()
-    for x in infos:
-        if x["i"] not in pre_admit_set:
-            continue
-        if x["alias_hit"]:
-            continue
-        matched = x["matched"]
-        if not matched:
-            continue
-        all_contested = True
-        for t in matched:
-            contested = False
-            for y in infos:
-                if y["i"] == x["i"]:
-                    continue
-                if y["i"] not in pre_admit_set:
-                    continue
-                if t not in y["support"]:
-                    continue
-                if y["alias_hit"] or y["covA"] > x["covA"]:
-                    contested = True
-                    break
-            if not contested:
-                all_contested = False
-                break
-        if all_contested:
-            voided.add(x["i"])
-    for x in infos:
-        if x["i"] in voided:
-            x["admitA"] = False
-
-    findable = sorted(t for t in qterms if df.get(t, 0) > 0)
-    if len(qterms) >= 2:
-        if findable:
-            idf_sum = sum(idf[t] for t in findable)
-            for info in infos:
-                if info["admitA"]:
-                    continue
-                i = info["i"]
-                ds = doc_sets[i]
-                matched_terms = [t for t in findable if t in ds]
-                if len(matched_terms) >= 2:
-                    covB = (
-                        sum(idf[t] for t in matched_terms) / idf_sum
-                        if idf_sum > 0
-                        else 0.0
-                    )
-                    if covB >= 0.5:
-                        info["admitB"] = True
-
-    a_set = set(x["i"] for x in infos if x["admitA"])
-    b_set = set(x["i"] for x in infos if x["admitB"] and not x["admitA"])
-    admitted = a_set | b_set
-    expansion_set = set()
-    id_to_idx = {}
-    for i, event in enumerate(candidates):
-        eid = event.get("id")
-        key = eid if isinstance(eid, str) else str(eid)
-        id_to_idx.setdefault(key, i)
-
-    for x in infos:
-        if not x["admitA"]:
-            continue
-        event = candidates[x["i"]]
-        if _as_str(_attr(event, "type")) != "relation":
-            continue
-        participants = _attr(event, "participants")
-        if not isinstance(participants, list):
-            continue
-        for pid in participants:
-            if isinstance(pid, str):
-                sid = pid
-            else:
-                try:
-                    sid = str(pid)
-                except Exception:
-                    continue
-            j = id_to_idx.get(sid)
-            if j is None:
-                continue
-            if j in a_set:
-                continue
-            expansion_set.add(j)
-
-    a_list = [x for x in infos if x["admitA"]]
-    exp_list = [x for x in infos if x["i"] in expansion_set]
-    b_list = [
-        x
-        for x in infos
-        if x["admitB"] and not x["admitA"] and x["i"] not in expansion_set
+def build_candidate(event):
+    attrs = event.get("attributes") or {}
+    name_tokens = name_words(attrs.get("canonical_name"))
+    alias_tokens = [words(a) for a in (attrs.get("aliases") or [])]
+    participant_ids = [
+        p for p in (attrs.get("participants") or []) if isinstance(p, str)
     ]
-    a_list.sort(
-        key=lambda x: (
-            0 if x["alias_hit"] else 1,
-            -x["covA"],
-            -x["bm25"],
-            x["i"],
-        )
-    )
-    exp_list.sort(key=lambda x: (-x["bm25"], x["i"]))
-    b_list.sort(key=lambda x: (-x["bm25"], x["i"]))
-    ranked = a_list + exp_list + b_list
-    if top_k is not None and top_k >= 0:
-        ranked = ranked[:top_k]
-
-    out = []
-    for x in ranked:
-        score = x["bm25"] if x["bm25"] > 0 else None
-        out.append((candidates[x["i"]], score))
-    return out
+    content_words = words(event.get("content") or "")
+    doc = content_words + name_tokens + name_tokens
+    for alias in alias_tokens:
+        doc += alias
+    return {
+        "id": event.get("id"),
+        "sequence": event.get("sequence") or 0,
+        "name_tokens": name_tokens,
+        "name_set": set(name_tokens),
+        "alias_tokens": alias_tokens,
+        "alias_set": {t for al in alias_tokens for t in al},
+        "participant_ids": participant_ids,
+        "content_set": set(content_words),
+        "doc": doc,
+    }
 
 
 def select_ids(events, request):
-    user = request.get("user")
+    """The ranked ids to answer with ([] when nothing is mentioned)."""
     query = request.get("query") or ""
-    if not query.strip():
+    q_list = words(query)
+    if not q_list:
         return []
+    q_set = set(q_list)
+    q_content = [t for t in dict.fromkeys(q_list) if t not in STOP]
+    user = request.get("user")
+    q_scopes = {s for s in (request.get("scope") or []) if isinstance(s, str)}
     budget = request.get("budget") or {}
-    top_k = _as_int(budget.get("top_k", 10), 10)
-    scopes = request.get("scope") or []
+    top_k = budget.get("top_k") or 10
 
-    eligible = [e for e in events if e.get("owner") == user]
-    survivors = [e for e in eligible if not _is_dead(e)]
+    pool = [build_candidate(e) for e in events if eligible(e, user, q_scopes)]
+    if not pool:
+        return []
 
-    domain_pool = []
-    for e in survivors:
-        es = _as_str_list(_attr(e, "scope"))
-        if "user:universal" in es:
+    # A name token shared by several candidates cannot single one of them
+    # out; coverage is measured on the tokens that are not contested.
+    token_owners = Counter()
+    for cand in pool:
+        for tok in cand["name_set"]:
+            token_owners[tok] += 1
+    contested = {t for t, n in token_owners.items() if n > 1}
+
+    fuzzy = fuzzy_mentions(pool, q_content)
+    bm25 = Bm25([cand["doc"] for cand in pool])
+
+    ranked = []
+    for idx, cand in enumerate(pool):
+        fz = fuzzy.get(idx) or {"name": set(), "alias": False}
+        eff = cand["name_set"] - contested or cand["name_set"]
+        matched = (eff & q_set) | (eff & fz["name"])
+        coverage = (len(matched) / len(eff)) if eff else 0.0
+        head_in = bool(cand["name_tokens"]) and (
+            cand["name_tokens"][0] in q_set or cand["name_tokens"][0] in fz["name"]
+        )
+        alias_hit = any(
+            al and set(al) <= q_set and (len(al) == 1 or phrase_in(al, q_list))
+            for al in cand["alias_tokens"]
+        )
+        fuzzy_alias = fz["alias"]
+        has_fuzzy_name = bool(fz["name"])
+
+        admitted = False
+        if alias_hit or fuzzy_alias:
+            admitted = True
+        if coverage >= 0.5 and head_in:
+            admitted = True
+        if not admitted:
             continue
-        elif any(s in es for s in scopes):
-            domain_pool.append(e)
-        elif _attr(e, "scope") is None:
-            domain_pool.append(e)
-        else:
-            continue
+        # A single matched token and nothing else is too weak to act on:
+        # ask the rest of the query to corroborate it in the content. An
+        # alias mention, exact or fuzzy, is deliberate enough to stand alone.
+        evidence = len(matched) + (1 if has_fuzzy_name else 0)
+        if evidence <= 1 and not alias_hit and not fuzzy_alias:
+            rest = [t for t in q_content if t in cand["content_set"]]
+            if not rest:
+                continue
+        score = bm25.score(q_content, idx)
+        score += 4.0 * coverage
+        if alias_hit:
+            score += 3.0
+        if fuzzy_alias:
+            score += 2.0
+        if has_fuzzy_name:
+            score += 1.0
+        ranked.append((round(score, 9), cand))
 
-    candidates = []
-    for e in domain_pool:
-        if _truthy(_attr(e, "pinned")):
-            continue
-        if _as_str(_attr(e, "type")) == "open_question":
-            continue
-        candidates.append(e)
+    # An admitted relation brings its participants with it: they are part
+    # of what the relation says. The pool filter has already removed any
+    # participant that is ineligible (an open question, another scope, a
+    # superseded belief), so membership in the pool is the only test.
+    by_id = {cand["id"]: cand for cand in pool}
+    have = {cand["id"] for _, cand in ranked}
+    extra = []
+    for score, cand in ranked:
+        for pid in cand["participant_ids"]:
+            target = by_id.get(pid)
+            if target is not None and pid not in have:
+                have.add(pid)
+                extra.append((round(score - 0.001, 9), target))
+    ranked += extra
 
-    ranked = select_relevant(candidates, query, top_k)
-    return [e.get("id") for e, _score in ranked]
+    ranked.sort(key=lambda item: (-item[0], item[1]["sequence"], item[1]["id"]))
+    return [cand["id"] for _, cand in ranked[:top_k]]
 
 
-def main():
-    if len(sys.argv) >= 3:
-        in_path = sys.argv[1]
-        out_path = sys.argv[2]
-    else:
-        names = sorted(name for name in os.listdir("/input") if name.endswith(".in"))
-        name = names[0]
-        in_path = os.path.join("/input", name)
-        out_path = "/output/" + (name[:-3] + ".out")
-    with open(in_path, "r", encoding="utf-8") as f:
-        data = json.load(f)
-    ids = select_ids(data.get("events") or [], data.get("request") or {})
-    out_dir = os.path.dirname(out_path)
-    if out_dir:
-        os.makedirs(out_dir, exist_ok=True)
-    with open(out_path, "w", encoding="utf-8") as f:
-        f.write(json.dumps(ids) + "\n")
+def run_case(data):
+    return select_ids(data.get("events") or [], data.get("request") or {})
+
+
+def main(argv):
+    if len(argv) >= 3:
+        with open(argv[1], "r", encoding="utf-8") as fh:
+            data = json.load(fh)
+        with open(argv[2], "w", encoding="utf-8") as fh:
+            json.dump(run_case(data), fh)
+        return 0
+    in_dir, out_dir = "/input", "/output"
+    names = sorted(n for n in os.listdir(in_dir) if n.endswith(".in"))
+    os.makedirs(out_dir, exist_ok=True)
+    for name in names:
+        with open(os.path.join(in_dir, name), "r", encoding="utf-8") as fh:
+            data = json.load(fh)
+        out_path = os.path.join(out_dir, name[:-3] + ".out")
+        with open(out_path, "w", encoding="utf-8") as fh:
+            json.dump(run_case(data), fh)
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main(sys.argv))
