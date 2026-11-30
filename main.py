@@ -76,12 +76,15 @@ def eligible(event, user, query_scopes):
     if attrs.get("pinned"):
         return False
     scope = attrs.get("scope")
-    if scope is not None:
+    if scope:
+        # A scope that carries user:universal marks an always-on persona
+        # fact; the gold rule never rewards those as retrieved beliefs.
+        if "user:universal" in scope:
+            return False
         domains = {s for s in scope if isinstance(s, str) and s.startswith("domain:")}
-        if not domains:
+        if domains and query_scopes and not domains.intersection(query_scopes):
             return False
-        if query_scopes and not domains.intersection(query_scopes):
-            return False
+    # A missing or empty scope means the belief lives in every scope.
     return True
 
 
@@ -168,14 +171,18 @@ def fuzzy_mentions(pool, query_content):
             head = cand["name_tokens"][0] if cand["name_tokens"] else None
             single_alias = {al[0] for al in cand["alias_tokens"] if len(al) == 1}
             for nt in cand["name_set"]:
-                if len(nt) >= 4 and nt != qt and qt != nt + "s" and one_edit(qt, nt):
+                if len(nt) >= 4 and nt != qt and qt != nt + "s" and nt != qt + "s" and one_edit(qt, nt):
                     slot = owners.setdefault(
                         idx, {"name": set(), "alias": False, "primary": False})
                     slot["name"].add(nt)
                     if nt == head:
                         slot["primary"] = True
-            for at in cand["alias_set"]:
-                if len(at) >= 4 and at != qt and qt != at + "s" and one_edit(qt, at):
+            # A fuzzy alias hit counts only for a standalone (single
+            # token) alias - a name variant in its own right. One token
+            # of a multi-token alias phrase is not a mention of the
+            # belief; the exact-phrase path covers those.
+            for at in single_alias:
+                if len(at) >= 4 and at != qt and qt != at + "s" and at != qt + "s" and one_edit(qt, at):
                     slot = owners.setdefault(
                         idx, {"name": set(), "alias": False, "primary": False})
                     slot["alias"] = True
@@ -248,6 +255,10 @@ def select_ids(events, request):
         for tok in cand["name_set"]:
             token_owners[tok] += 1
     contested = {t for t, n in token_owners.items() if n > 1}
+    # How many candidates carry each exact name token set: a fully
+    # contested name can still be mentioned as a whole when the set
+    # is unique to one candidate.
+    set_owners = Counter(frozenset(cand["name_set"]) for cand in pool)
 
     fuzzy = fuzzy_mentions(pool, q_content)
     bm25 = Bm25([cand["doc"] for cand in pool])
@@ -255,12 +266,29 @@ def select_ids(events, request):
     ranked = []
     for idx, cand in enumerate(pool):
         fz = fuzzy.get(idx) or {"name": set(), "alias": False}
-        eff = cand["name_set"] - contested or cand["name_set"]
-        matched = (eff & q_set) | (eff & fz["name"])
-        coverage = (len(matched) / len(eff)) if eff else 0.0
-        head_in = bool(cand["name_tokens"]) and (
-            cand["name_tokens"][0] in q_set or cand["name_tokens"][0] in fz["name"]
-        )
+        # Coverage is measured on the uncontested name tokens only.
+        eff = cand["name_set"] - contested
+        if eff:
+            matched = (eff & q_set) | (eff & fz["name"])
+            coverage = len(matched) / len(eff)
+            # The head that must be mentioned is the first UNCONTESTED
+            # name token; a contested head (shared with siblings)
+            # proves nothing about this candidate.
+            eff_head = next((t for t in cand["name_tokens"] if t in eff), None)
+            head_in = eff_head is not None and (
+                eff_head in q_set or eff_head in fz["name"]
+            )
+        else:
+            # Every name token is shared with some sibling, so no
+            # single token singles this candidate out. The name can
+            # still be mentioned AS A WHOLE: the query must match all
+            # of its tokens, and the token set must be unique to this
+            # candidate (identical twin names stay ambiguous).
+            matched = (cand["name_set"] & q_set) | (cand["name_set"] & fz["name"])
+            full = matched == cand["name_set"] and bool(cand["name_set"])
+            unique = set_owners[frozenset(cand["name_set"])] == 1
+            coverage = 1.0 if full and unique else 0.0
+            head_in = coverage == 1.0
         alias_hit = any(
             al and set(al) <= q_set and (len(al) == 1 or phrase_in(al, q_list))
             for al in cand["alias_tokens"]
@@ -277,7 +305,8 @@ def select_ids(events, request):
             continue
         # A single matched token and nothing else is too weak to act on:
         # ask the rest of the query to corroborate it in the content. An
-        # alias mention, exact or fuzzy, is deliberate enough to stand alone.
+        # alias mention, exact or fuzzy, is deliberate enough to stand
+        # alone (a real dev case is admitted by a lone alias alone).
         evidence = len(matched) + (1 if has_fuzzy_name else 0)
         if evidence <= 1 and not alias_hit and not fuzzy_alias:
             rest = [t for t in q_content if t in cand["content_set"]]
